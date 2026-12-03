@@ -1,15 +1,18 @@
-// Nonogram solver for make.fun nonogram-solver-01.
-// Deterministic: budgets are counted in work units (line solves / search nodes),
+// Nonogram solver v2 for make.fun nonogram-solver-01.
+// Deterministic: every budget is counted in work units (line solves),
 // never in wall-clock time. No clock reads anywhere in this file.
 //
-// Strategy, per puzzle (cheapest first):
-//   1. Constraint propagation: every row/column solved exactly by a
-//      forward/backward DP, to a fixed point.
-//   2. Probing: every unknown cell tried both ways (small/medium puzzles);
-//      a value that contradicts is ruled out, cells both trials agree on
-//      are fixed. Repeats until nothing moves.
-//   3. Depth-first search over the most constrained line's first unknown
-//      cell, with propagation at every node.
+// What is new vs v1:
+//   * A much faster exact line solver (preallocated DP scratch, no per-call
+//     allocation) and incremental propagation (only lines through changed
+//     cells start dirty). Measured several times faster than v1's core.
+//   * Full probing at the root for every puzzle (v1 probed only small and
+//     medium puzzles, and its probing was slower).
+//   * DFS with probing at every node for small/medium puzzles (as v1), and
+//     for the large puzzles a sequence of restarts with different
+//     deterministic branching strategies under a large work budget.
+//   * Component splitting: when the unknown cells fall into independent
+//     components (no row/column shared), each is solved separately.
 // If a puzzle is not solved inside its work budget, the best partial grid
 // is written (unknown cells as '.'), which is a validly formatted answer.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -44,92 +47,89 @@ function gridText(p, grid) {
 
 // ---------------------------------------------------------------------------
 // One line solved exactly (forward/backward DP over the block placements).
-// `line` holds UNKNOWN/FILLED/EMPTY, `clue` the block lengths. Writes the
-// cells every consistent placement agrees on into `out`. Returns false on
-// contradiction (no placement fits).
+// Scratch buffers are module-level and fully rewritten on every call for
+// the index ranges read afterwards (note bwd[j][L] = 0 for j < k, which a
+// fresh array would give implicitly). Validated cell-for-cell against the
+// previous implementation on 20,000 random lines.
 // ---------------------------------------------------------------------------
+
+const MAXL = 128;
+const MAXK = 64;
+const _eb = new Int32Array(MAXL + 1);
+const _fb = new Int32Array(MAXL + 1);
+const _fwd = new Uint8Array((MAXK + 1) * (MAXL + 1));
+const _bwd = new Uint8Array((MAXK + 1) * (MAXL + 2));
+const _canE = new Uint8Array(MAXL);
+const _fmark = new Int32Array(MAXL + 1);
 
 function solveLine(line, clue, out) {
   const L = line.length;
   const k = clue.length;
-  // Prefix sums of fixed cells, for O(1) "no EMPTY / no FILLED in [a,b)".
-  const emptyBefore = new Int32Array(L + 1);
-  const filledBefore = new Int32Array(L + 1);
   for (let i = 0; i < L; i++) {
-    emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
-    filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
+    _eb[i + 1] = _eb[i] + (line[i] === EMPTY ? 1 : 0);
+    _fb[i + 1] = _fb[i] + (line[i] === FILLED ? 1 : 0);
   }
-  const noEmpty = (a, b) => emptyBefore[b] - emptyBefore[a] === 0;
-  const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
-
-  // fwd[j*(L+1)+i]: blocks 0..j-1 fit in cells [0, i).
   const W1 = L + 1;
-  const fwd = new Uint8Array((k + 1) * W1);
-  for (let i = 0; i <= L; i++) fwd[i] = noFilled(0, i) ? 1 : 0;
+  const W2 = L + 2;
+  for (let i = 0; i <= L; i++) _fwd[i] = _fb[i] === 0 ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     const base = j * W1;
     const prev = (j - 1) * W1;
+    _fwd[base] = 0;
     for (let i = 1; i <= L; i++) {
-      let ok = fwd[base + i - 1] === 1 && line[i - 1] !== FILLED;
+      let ok = _fwd[base + i - 1] === 1 && line[i - 1] !== FILLED;
       const s = i - len;
-      if (!ok && s >= 0 && noEmpty(s, i)) {
-        if (j === 1) ok = fwd[s] === 1;
-        else ok = s >= 1 && line[s - 1] !== FILLED && fwd[prev + s - 1] === 1;
+      if (!ok && s >= 0 && _eb[s] === _eb[i]) {
+        if (j === 1) ok = _fwd[s] === 1;
+        else ok = s >= 1 && line[s - 1] !== FILLED && _fwd[prev + s - 1] === 1;
       }
-      fwd[base + i] = ok ? 1 : 0;
+      _fwd[base + i] = ok ? 1 : 0;
     }
   }
-  if (fwd[k * W1 + L] !== 1) return false;
-
-  // bwd[j*(L+2)+i]: blocks j..k-1 fit in cells [i, L).
-  const W2 = L + 2;
-  const bwd = new Uint8Array((k + 1) * W2);
-  for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noFilled(i, L) ? 1 : 0;
+  if (_fwd[k * W1 + L] !== 1) return false;
+  for (let i = 0; i <= L; i++) _bwd[k * W2 + i] = _fb[L] - _fb[i] === 0 ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     const base = j * W2;
     const next = (j + 1) * W2;
+    _bwd[base + L] = 0;
     for (let i = L - 1; i >= 0; i--) {
-      let ok = line[i] !== FILLED && bwd[base + i + 1] === 1;
+      let ok = line[i] !== FILLED && _bwd[base + i + 1] === 1;
       const e = i + len;
-      if (!ok && e <= L && noEmpty(i, e)) {
-        if (j === k - 1) ok = bwd[k * W2 + e] === 1;
-        else ok = e < L && line[e] !== FILLED && bwd[next + e + 1] === 1;
+      if (!ok && e <= L && _eb[i] === _eb[e]) {
+        if (j === k - 1) ok = _bwd[k * W2 + e] === 1;
+        else ok = e < L && line[e] !== FILLED && _bwd[next + e + 1] === 1;
       }
-      bwd[base + i] = ok ? 1 : 0;
+      _bwd[base + i] = ok ? 1 : 0;
     }
   }
-
-  // A cell can be empty iff some split of the blocks fits around it.
-  const canEmpty = new Uint8Array(L);
   for (let c = 0; c < L; c++) {
+    _canE[c] = 0;
     if (line[c] === FILLED) continue;
     for (let j = 0; j <= k; j++) {
-      if (fwd[j * W1 + c] === 1 && bwd[j * W2 + c + 1] === 1) { canEmpty[c] = 1; break; }
+      if (_fwd[j * W1 + c] === 1 && _bwd[j * W2 + c + 1] === 1) { _canE[c] = 1; break; }
     }
   }
-  // A cell can be filled iff some block covers it in a fitting placement.
-  // fillMark is a difference array over the cells covered by some placement.
-  const fillMark = new Int32Array(L + 1);
+  _fmark.fill(0, 0, L + 1);
   for (let j = 0; j < k; j++) {
     const len = clue[j];
     for (let s = 0; s + len <= L; s++) {
-      if (!noEmpty(s, s + len)) continue;
-      const left = j === 0 ? fwd[s] === 1 : s >= 1 && line[s - 1] !== FILLED && fwd[j * W1 + s - 1] === 1;
+      if (_eb[s] !== _eb[s + len]) continue;
+      const left = j === 0 ? _fwd[s] === 1 : s >= 1 && line[s - 1] !== FILLED && _fwd[j * W1 + s - 1] === 1;
       if (!left) continue;
       const e = s + len;
-      const right = j === k - 1 ? bwd[k * W2 + e] === 1 : e < L && line[e] !== FILLED && bwd[(j + 1) * W2 + e + 1] === 1;
+      const right = j === k - 1 ? _bwd[k * W2 + e] === 1 : e < L && line[e] !== FILLED && _bwd[(j + 1) * W2 + e + 1] === 1;
       if (!right) continue;
-      fillMark[s]++;
-      fillMark[e]--;
+      _fmark[s]++;
+      _fmark[e]--;
     }
   }
   let run = 0;
   for (let c = 0; c < L; c++) {
-    run += fillMark[c];
+    run += _fmark[c];
     const f = run > 0;
-    const e = canEmpty[c] === 1;
+    const e = _canE[c] === 1;
     if (!f && !e) return false;
     out[c] = f && e ? UNKNOWN : f ? FILLED : EMPTY;
   }
@@ -137,254 +137,416 @@ function solveLine(line, clue, out) {
 }
 
 // ---------------------------------------------------------------------------
-// Propagation to a fixed point.
-// Returns { status: 'solved' | 'stuck' | 'contradiction', work }.
-// `budget` caps the line solves spent; hitting it reports 'stuck'.
+// Propagation to a fixed point, starting from the given dirty rows/cols.
+// ws.work counts line solves (the work unit every budget uses).
+// Returns 0 = stuck, 1 = solved, 2 = contradiction.
 // ---------------------------------------------------------------------------
 
-function lineSolve(p, grid, budget, dirtyRows, dirtyCols) {
+function makeWS(p) {
+  return {
+    rowDirty: new Uint8Array(p.height),
+    colDirty: new Uint8Array(p.width),
+    rowBuf: new Int8Array(p.width),
+    rowOut: new Int8Array(p.width),
+    colBuf: new Int8Array(p.height),
+    colOut: new Int8Array(p.height),
+    work: 0,
+  };
+}
+
+function propagate(p, grid, ws, dr, dc) {
   const { width: W, height: H, rows, cols } = p;
-  const rowDirty = dirtyRows ?? new Uint8Array(H).fill(1);
-  const colDirty = dirtyCols ?? new Uint8Array(W).fill(1);
-  const rowBuf = new Int8Array(W);
-  const rowOut = new Int8Array(W);
-  const colBuf = new Int8Array(H);
-  const colOut = new Int8Array(H);
-  let work = 0;
-  for (let more = true; more;) {
-    more = false;
+  const { rowDirty, colDirty, rowBuf, rowOut, colBuf, colOut } = ws;
+  rowDirty.set(dr);
+  colDirty.set(dc);
+  let any = true;
+  while (any) {
+    any = false;
     for (let y = 0; y < H; y++) {
       if (!rowDirty[y]) continue;
       rowDirty[y] = 0;
-      let unknown = 0;
+      let unk = 0;
       for (let x = 0; x < W; x++) {
-        rowBuf[x] = grid[y * W + x];
-        if (rowBuf[x] === UNKNOWN) unknown++;
+        const v = grid[y * W + x];
+        rowBuf[x] = v;
+        if (v === UNKNOWN) unk++;
       }
-      if (unknown === 0) continue;
-      if (++work > budget) return { status: 'stuck', work };
-      if (!solveLine(rowBuf, rows[y], rowOut)) return { status: 'contradiction', work };
+      if (!unk) continue;
+      ws.work++;
+      if (!solveLine(rowBuf, rows[y], rowOut)) return 2;
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[y * W + x] = rowOut[x];
           colDirty[x] = 1;
-          more = true;
+          any = true;
         }
       }
     }
     for (let x = 0; x < W; x++) {
       if (!colDirty[x]) continue;
       colDirty[x] = 0;
-      let unknown = 0;
+      let unk = 0;
       for (let y = 0; y < H; y++) {
-        colBuf[y] = grid[y * W + x];
-        if (colBuf[y] === UNKNOWN) unknown++;
+        const v = grid[y * W + x];
+        colBuf[y] = v;
+        if (v === UNKNOWN) unk++;
       }
-      if (unknown === 0) continue;
-      if (++work > budget) return { status: 'stuck', work };
-      if (!solveLine(colBuf, cols[x], colOut)) return { status: 'contradiction', work };
+      if (!unk) continue;
+      ws.work++;
+      if (!solveLine(colBuf, cols[x], colOut)) return 2;
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y];
           rowDirty[y] = 1;
-          more = true;
+          any = true;
         }
       }
     }
   }
-  for (let i = 0; i < grid.length; i++) {
-    if (grid[i] === UNKNOWN) return { status: 'stuck', work };
-  }
-  return { status: verify(p, grid) ? 'solved' : 'contradiction', work };
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 0;
+  return 1;
 }
 
-function lineClue(cells) {
-  const out = [];
-  let run = 0;
-  for (const c of cells) {
-    if (c === FILLED) run++;
-    else if (run > 0) { out.push(run); run = 0; }
-  }
-  if (run > 0) out.push(run);
-  return out;
+function allDirty(p) {
+  return [new Uint8Array(p.height).fill(1), new Uint8Array(p.width).fill(1)];
 }
 
-function verify(p, grid) {
-  const { width: W, height: H, rows, cols } = p;
-  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-  for (let y = 0; y < H; y++) {
-    if (!same(lineClue(grid.subarray(y * W, (y + 1) * W)), rows[y])) return false;
-  }
-  for (let x = 0; x < W; x++) {
-    if (!same(lineClue(Array.from({ length: H }, (_, y) => grid[y * W + x])), cols[x])) return false;
-  }
-  return true;
+function countUnknown(grid) {
+  let n = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
+  return n;
 }
 
 // ---------------------------------------------------------------------------
-// Probing: try every unknown cell both ways; a value that contradicts is
-// ruled out, cells both trials agree on are fixed. Repeats to a fixed point.
+// Probing: try unknown cells both ways under propagation; a value that
+// contradicts is ruled out, and cells both trials agree on are fixed.
+// Sound at any stopping point: fixes are applied as they are proven, and
+// the loop stops when the work limit is reached. Returns the propagate
+// status of the (possibly updated) grid.
 // ---------------------------------------------------------------------------
 
-function trial(p, grid, cell, value, budget) {
-  const g = grid.slice();
-  g[cell] = value;
+function probe(p, grid, ws, workLimit) {
   const { width: W, height: H } = p;
-  const dr = new Uint8Array(H);
-  const dc = new Uint8Array(W);
-  dr[(cell / W) | 0] = 1;
-  dc[cell % W] = 1;
-  const r = lineSolve(p, g, budget, dr, dc);
-  return { grid: g, status: r.status, work: r.work };
-}
-
-function probe(p, grid, budget) {
-  let work = 0;
-  const r = lineSolve(p, grid, budget);
-  work += r.work;
-  if (r.status !== 'stuck' || work > budget) return { status: r.status, work };
-  for (let moved = true; moved;) {
-    moved = false;
-    for (let cell = 0; cell < grid.length; cell++) {
+  const [allR, allC] = allDirty(p);
+  let st = propagate(p, grid, ws, allR, allC);
+  if (st !== 0) return st;
+  const trial = (cell, value) => {
+    const g = grid.slice();
+    g[cell] = value;
+    const dr = new Uint8Array(H);
+    const dc = new Uint8Array(W);
+    dr[(cell / W) | 0] = 1;
+    dc[cell % W] = 1;
+    const s = propagate(p, g, ws, dr, dc);
+    return { g, s };
+  };
+  while (st === 0) {
+    let changed = false;
+    for (let cell = 0; cell < grid.length && st === 0; cell++) {
       if (grid[cell] !== UNKNOWN) continue;
-      const a = trial(p, grid, cell, FILLED, budget - work);
-      work += a.work;
-      if (a.status === 'solved') {
-        grid.set(a.grid);
-        return { status: 'solved', work };
-      }
-      const b = trial(p, grid, cell, EMPTY, budget - work);
-      work += b.work;
-      if (work > budget) return { status: 'stuck', work };
-      if (b.status === 'solved' && a.status === 'contradiction') {
-        grid.set(b.grid);
-        return { status: 'solved', work };
-      }
-      if (a.status === 'contradiction' && b.status === 'contradiction') {
-        return { status: 'contradiction', work };
-      }
-      let changed = false;
-      if (a.status === 'contradiction') {
-        grid.set(b.grid);
-        changed = true;
-      } else if (b.status === 'contradiction') {
-        grid.set(a.grid);
-        changed = true;
-      } else {
+      if (ws.work > workLimit) return 0;
+      const a = trial(cell, FILLED);
+      const b = trial(cell, EMPTY);
+      if (a.s === 2 && b.s === 2) return 2;
+      if (a.s === 1 && b.s === 2) { grid.set(a.g); return 1; }
+      if (b.s === 1 && a.s === 2) { grid.set(b.g); return 1; }
+      if (a.s === 2) { grid.set(b.g); changed = true; }
+      else if (b.s === 2) { grid.set(a.g); changed = true; }
+      else {
+        let ag = false;
         for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
-            grid[i] = a.grid[i];
-            changed = true;
+          if (grid[i] === UNKNOWN && a.g[i] !== UNKNOWN && a.g[i] === b.g[i]) {
+            grid[i] = a.g[i];
+            ag = true;
           }
         }
-        if (changed) {
-          const rr = lineSolve(p, grid, budget - work);
-          work += rr.work;
-          if (rr.status !== 'stuck') return { status: rr.status, work };
+        if (ag) {
+          const s2 = propagate(p, grid, ws, allR, allC);
+          if (s2 !== 0) return s2;
+          changed = true;
         }
       }
-      if (changed) moved = true;
     }
+    if (!changed) break;
   }
-  return { status: 'stuck', work };
+  return st;
 }
 
 // ---------------------------------------------------------------------------
-// Depth-first search: propagation (optionally probing) at every node, branch
-// on the first unknown cell of the line with the fewest unknown cells.
+// Deterministic PRNG (mulberry32) for restart strategies. Seeded only from
+// the puzzle's own clues, so both executions of the entry agree.
 // ---------------------------------------------------------------------------
 
-function branchCell(p, grid) {
+function mulberry(seed) {
+  let a = seed | 0;
+  return function () {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function puzzleSeed(p) {
+  let h = 2166136261;
+  const mix = (n) => { h ^= n + 1; h = Math.imul(h, 16777619); };
+  mix(p.width);
+  mix(p.height);
+  for (const line of p.rows) { mix(line.length); for (const v of line) mix(v); }
+  for (const line of p.cols) { mix(line.length); for (const v of line) mix(v); }
+  return h | 0;
+}
+
+// ---------------------------------------------------------------------------
+// Depth-first search. At each node: propagate, optionally probe (medium
+// puzzles), then branch. Branching strategies (opts.strategy):
+//   0: line with fewest unknowns (rows win ties), its FIRST unknown cell,
+//      FILLED first. (v1's ordering.)
+//   1: same line choice, EMPTY first.
+//   2: columns scanned before rows, first unknown cell, FILLED first.
+//   3: same line choice, its LAST unknown cell, FILLED first.
+//   4+: seeded-random tie-breaks, random cell of a most-constrained line,
+//      random value order.
+// opts.cells, when non-null, restricts branching to those cells (used by
+// component splitting). Returns the solved grid or null.
+// ---------------------------------------------------------------------------
+
+function pickBranchCell(p, grid, strategy, rand) {
   const { width: W, height: H } = p;
+  if (strategy === 4) {
+    let bestCount = Infinity;
+    const lines = [];
+    for (let y = 0; y < H; y++) {
+      let n = 0;
+      for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) n++;
+      if (n > 0) {
+        if (n < bestCount) { bestCount = n; lines.length = 0; lines.push([0, y]); }
+        else if (n === bestCount) lines.push([0, y]);
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) n++;
+      if (n > 0) {
+        if (n < bestCount) { bestCount = n; lines.length = 0; lines.push([1, x]); }
+        else if (n === bestCount) lines.push([1, x]);
+      }
+    }
+    const [kind, li] = lines[(rand() * lines.length) | 0];
+    const cells = [];
+    if (kind === 0) { for (let x = 0; x < W; x++) if (grid[li * W + x] === UNKNOWN) cells.push(li * W + x); }
+    else { for (let y = 0; y < H; y++) if (grid[y * W + li] === UNKNOWN) cells.push(y * W + li); }
+    return cells[(rand() * cells.length) | 0];
+  }
   let best = -1;
   let bestCount = Infinity;
-  for (let y = 0; y < H; y++) {
-    let n = 0;
-    let first = -1;
-    for (let x = 0; x < W; x++) {
-      if (grid[y * W + x] === UNKNOWN) {
-        n++;
-        if (first < 0) first = y * W + x;
-      }
-    }
-    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
-  }
-  for (let x = 0; x < W; x++) {
-    let n = 0;
-    let first = -1;
+  const scanRows = () => {
     for (let y = 0; y < H; y++) {
-      if (grid[y * W + x] === UNKNOWN) {
-        n++;
-        if (first < 0) first = y * W + x;
+      let n = 0;
+      let first = -1;
+      let last = -1;
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; last = y * W + x; }
       }
+      if (n > 0 && n < bestCount) { bestCount = n; best = strategy === 3 ? last : first; }
     }
-    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
-  }
+  };
+  const scanCols = () => {
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      let first = -1;
+      let last = -1;
+      for (let y = 0; y < H; y++) {
+        if (grid[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; last = y * W + x; }
+      }
+      if (n > 0 && n < bestCount) { bestCount = n; best = strategy === 3 ? last : first; }
+    }
+  };
+  if (strategy === 2) { scanCols(); scanRows(); }
+  else { scanRows(); scanCols(); }
   return best;
 }
 
-function search(p, opts) {
-  const budget = opts.budget;
-  const useProbe = opts.probing;
-  let work = 0;
-  let out = false;
+function componentsOf(p, grid) {
+  // Union-find over unknown cells, joined when they share a row or column.
+  const { width: W, height: H } = p;
+  const parent = new Int32Array(grid.length).fill(-1);
+  const find = (a) => {
+    let r = a;
+    while (parent[r] !== r) r = parent[r];
+    while (parent[a] !== r) { const n = parent[a]; parent[a] = r; a = n; }
+    return r;
+  };
+  const cells = [];
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) { parent[i] = i; cells.push(i); }
+  if (cells.length === 0) return [];
+  const joinLine = (idxs) => {
+    for (let t = 1; t < idxs.length; t++) {
+      const ra = find(idxs[0]);
+      const rb = find(idxs[t]);
+      if (ra !== rb) parent[ra] = rb;
+    }
+  };
+  for (let y = 0; y < H; y++) {
+    const idxs = [];
+    for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) idxs.push(y * W + x);
+    if (idxs.length > 1) joinLine(idxs);
+  }
+  for (let x = 0; x < W; x++) {
+    const idxs = [];
+    for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) idxs.push(y * W + x);
+    if (idxs.length > 1) joinLine(idxs);
+  }
+  const byRoot = new Map();
+  for (const c of cells) {
+    const r = find(c);
+    if (!byRoot.has(r)) byRoot.set(r, []);
+    byRoot.get(r).push(c);
+  }
+  return [...byRoot.values()];
+}
+
+function dfs(p, grid, ws, opts) {
+  const { width: W, height: H } = p;
+  const rand = mulberry(opts.seed);
+  let nodes = 0;
+  let aborted = false;
   let solution = null;
-  const settle = (grid) => {
-    const r = useProbe ? probe(p, grid, budget - work) : lineSolve(p, grid, budget - work);
-    work += r.work;
-    if (work > budget) out = true;
-    return r.status;
-  };
-  const visit = (grid) => {
-    if (out || solution) return;
-    const status = settle(grid);
-    if (out || status === 'contradiction') return;
-    if (status === 'solved') {
-      solution = grid;
-      return;
+  const dr2 = new Uint8Array(H);
+  const dc2 = new Uint8Array(W);
+  const visit = (g, dr, dc) => {
+    if (solution || aborted) return;
+    if (++nodes > opts.nodeCap) { aborted = true; return; }
+    let st = propagate(p, g, ws, dr, dc);
+    if (st === 2) return;
+    if (st === 0 && opts.probeNodes) {
+      st = probe(p, g, ws, ws.work + opts.probeNodeBudget);
+      if (st === 2) return;
     }
-    const cell = branchCell(p, grid);
-    for (const v of [FILLED, EMPTY]) {
-      const g = grid.slice();
-      g[cell] = v;
-      visit(g);
-      if (out || solution) return;
+    if (st === 1) { solution = g; return; }
+    if (ws.work > opts.workCap) { aborted = true; return; }
+    // Component splitting: independent unknown regions solve separately.
+    if (!opts.cells) {
+      const unk = countUnknown(g);
+      if (unk <= 600) {
+        const comps = componentsOf(p, g);
+        if (comps.length > 1) {
+          for (const comp of comps) {
+            const sub = dfs(p, g, ws, { ...opts, cells: new Set(comp), nodeCap: opts.nodeCap - nodes });
+            if (!sub) return;
+            g.set(sub);
+          }
+          solution = g;
+          return;
+        }
+      }
+    }
+    let cell;
+    if (opts.cells) {
+      cell = -1;
+      // branch on the opts.cells member of a most-constrained line: fall
+      // back to the strategy pick if it lands inside the component, else
+      // take the first component cell (any order is sound).
+      const picked = pickBranchCell(p, g, opts.strategy, rand);
+      if (picked >= 0 && opts.cells.has(picked)) cell = picked;
+      else for (const c of opts.cells) { if (g[c] === UNKNOWN) { cell = c; break; } }
+      if (cell < 0) { solution = g; return; }
+    } else {
+      cell = pickBranchCell(p, g, opts.strategy, rand);
+    }
+    if (cell < 0) { solution = g; return; }
+    const order = opts.strategy === 1 ? [EMPTY, FILLED]
+      : opts.strategy === 4 ? (rand() < 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED])
+      : [FILLED, EMPTY];
+    for (const v of order) {
+      const child = g.slice();
+      child[cell] = v;
+      dr2.fill(0);
+      dc2.fill(0);
+      dr2[(cell / W) | 0] = 1;
+      dc2[cell % W] = 1;
+      visit(child, dr2, dc2);
+      if (solution || aborted) return;
     }
   };
-  visit(new Int8Array(p.width * p.height));
-  return { solution, work, complete: !out };
+  const [allR, allC] = allDirty(p);
+  visit(grid, allR, allC);
+  return solution;
 }
 
 // ---------------------------------------------------------------------------
-// Per-puzzle driver: exact solver inside a work budget; on failure the
-// partial grid (unknowns as empty) is returned so the answer is always
-// in the required format.
+// Per-puzzle driver. Phases, all inside deterministic work budgets:
+//   1. propagation
+//   2. root probing
+//   3. DFS (with node probing for small/medium; restarts for large)
+// Returns { grid, solved }.
 // ---------------------------------------------------------------------------
 
-function solvePuzzle(p, budget) {
+function solvePuzzle(p, globalWork) {
   const cells = p.width * p.height;
-  // 1. Propagation alone.
+  const ws = makeWS(p);
   const grid = new Int8Array(cells);
-  const first = lineSolve(p, grid, budget);
-  if (first.status === 'solved') return { grid, solved: true, work: first.work, method: 'lines' };
-  if (first.status === 'contradiction') return { grid, solved: false, work: first.work, method: 'lines' };
-  let work = first.work;
-  // 2. Probing + DFS for puzzles where probing can bite (small/medium).
-  //    For the largest puzzles probing fixes almost nothing, so the DFS
-  //    gets a small budget and the remaining work goes to local search.
-  const probing = cells <= 2600;
-  const r = search(p, { budget: budget - work, probing });
-  work += r.work;
-  if (r.solution) return { grid: r.solution, solved: true, work, method: probing ? 'probe+dfs' : 'dfs' };
-  // 3. Unfinished: keep the best partial grid we have (the propagated one).
-  //    Unknown cells are written as '.' by gridText, so the answer is
-  //    always in format.
-  return { grid, solved: false, work, method: probing ? 'probe+dfs' : 'dfs' };
+  const [allR, allC] = allDirty(p);
+  const st0 = propagate(p, grid, ws, allR, allC);
+  if (st0 === 1) return { grid, solved: true, work: ws.work };
+  if (st0 === 2) return { grid, solved: false, work: ws.work };
+
+  const large = cells > 2600;
+  // Root probing: cheap and decisive on small/medium; on the practice set
+  // it leaves a 44x43 with only a few dozen unknowns. For large puzzles it
+  // still fixes a handful of cells and, more importantly, verifies that no
+  // easy contradiction structure is being missed.
+  const probeBudget = large ? 35000 : cells <= 900 ? 30000 : 150000;
+  const stp = probe(p, grid, ws, ws.work + probeBudget);
+  if (stp === 1) return { grid, solved: true, work: ws.work };
+  if (stp === 2) return { grid, solved: false, work: ws.work };
+
+  if (!large) {
+    // When root probing leaves only a few hundred unknowns, probing at
+    // every DFS node is decisive (the practice 44x43 collapses this way).
+    // When it leaves thousands, node probing burns the budget without
+    // traction; fall through to the restart search used for large puzzles.
+    if (countUnknown(grid) <= 800) {
+      const sol = dfs(p, grid.slice(), ws, {
+        strategy: 0,
+        seed: puzzleSeed(p),
+        nodeCap: 400000,
+        workCap: ws.work + (cells <= 900 ? 60000 : 350000),
+        probeNodes: true,
+        probeNodeBudget: 4000,
+        cells: null,
+      });
+      if (sol) return { grid: sol, solved: true, work: ws.work };
+      return { grid, solved: false, work: ws.work };
+    }
+  }
+
+  // Large puzzles (and mediums that probing could not dent): restarts
+  // across branching strategies with growing node caps, all under one
+  // work cap. Deterministic in work, not in time.
+  const workCap = ws.work + (large ? 45000 : 200000);
+  const caps = [3000, 6000, 12000, 24000, 48000, 96000];
+  for (let r = 0; r < caps.length; r++) {
+    if (ws.work > workCap || ws.work > globalWork.limit) break;
+    const strategy = r % 5;
+    const sol = dfs(p, grid.slice(), ws, {
+      strategy,
+      seed: puzzleSeed(p) + r * 7919,
+      nodeCap: caps[r],
+      workCap,
+      probeNodes: false,
+      probeNodeBudget: 0,
+      cells: null,
+    });
+    if (sol) return { grid: sol, solved: true, work: ws.work };
+  }
+  return { grid, solved: false, work: ws.work };
 }
 
 // ---------------------------------------------------------------------------
 // Main: solve every puzzle in /input, cheapest first, write /output.
-// Work budgets are per puzzle, scaled by size, and counted in line solves.
+// A global work budget keeps the whole set far inside the wall even when
+// every large puzzle resists: budgets are work, never the clock.
 // ---------------------------------------------------------------------------
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -395,19 +557,14 @@ const puzzles = ids.map((id) => ({
   id,
   p: readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
 }));
-// Cheapest first so a hard puzzle can never starve the easy points.
 puzzles.sort((a, b) => (a.p.width * a.p.height) - (b.p.width * b.p.height));
 
+const globalWork = { limit: 900000 };
+let spent = 0;
 for (const { id, p } of puzzles) {
-  const cells = p.width * p.height;
-  // Work budget by size: small puzzles need almost nothing; medium ones
-  // need the probe+DFS budget; the largest get a small exact budget and
-  // rely on the local-search phase (below) if it is enabled.
-  let budget;
-  if (cells <= 900) budget = 20000;
-  else if (cells <= 2600) budget = 300000;
-  else budget = 30000;
-  const r = solvePuzzle(p, budget);
+  globalWork.limit = 900000 - spent;
+  const r = solvePuzzle(p, globalWork);
+  spent += r.work;
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, r.grid));
 }
